@@ -95,8 +95,8 @@ github.com/kcp-dev/apimachinery/v2 v2.34.0 h1:+fv7S/J+Y/d1evuulZB9mf6VG6BQ1pIvEG
 github.com/kcp-dev/apimachinery/v2 v2.34.0/go.mod h1:Ofl5G63tVCGIjnjOjKo3mvveWJpstPrgWdXxmFTEzpE=
 github.com/kcp-dev/logicalcluster/v3 v3.0.5 h1:JbYakokb+5Uinz09oTXomSUJVQsqfxEvU4RyHUYxHOU=
 github.com/kcp-dev/logicalcluster/v3 v3.0.5/go.mod h1:EWBUBxdr49fUB1cLMO4nOdBWmYifLbP1LfoL20KkXYY=
-github.com/kcp-dev/multicluster-provider/client v0.9.0 h1:/+i9rPb3ArnUMe6VTx3PZ5Cay9ZYtmtHZdbQIM4mZjQ=
-github.com/kcp-dev/multicluster-provider/client v0.9.0/go.mod h1:kK9CSLmECoRiOU+xKOhIE4tHpQBcBbBvWOgKORC/eqI=
+github.com/kcp-dev/multicluster-provider/client v0.10.0 h1:oFJypLqlb11EEh3XxSUAKHkWESBDDHvYY/DwewBCkW8=
+github.com/kcp-dev/multicluster-provider/client v0.10.0/go.mod h1:kK9CSLmECoRiOU+xKOhIE4tHpQBcBbBvWOgKORC/eqI=
 github.com/kcp-dev/sdk v0.34.0 h1:ZRRVYmJl8rMDbh1jdMMkvrplVkDeDMhRigoRdnVnmtw=
 github.com/kcp-dev/sdk v0.34.0/go.mod h1:MDrFpDUFkdEKr5+jg6hL2IMAJPU6mzr1Eyf7/B7kfRY=
 github.com/klauspost/compress v1.19.0 h1:sXLILfc9jV2QYWkzFOPWStmcUVH2RHEB1JCdY2oVvCQ=
