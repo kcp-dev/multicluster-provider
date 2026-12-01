@@ -25,53 +25,74 @@ Patch releases are tagged from the corresponding release branch. New features ta
 
 ## Creating a Release
 
+The release branch and the release tag must point at the same commit as
+`main` at the time of the release. To achieve that, the client module is
+tagged and the root module's dependency on it is bumped on `main` *before*
+the release branch is cut.
+
 ### Minor Release (e.g., v0.6.0)
 
-1. Create a release branch from `main`:
+1. Tag the client module at the current `main` (signed):
    ```sh
-   git checkout main
-   git pull upstream main
-   git checkout -b release-0.6
-   git push upstream release-0.6
-   ```
-
-2. Tag both modules (signed), first update client as multicluster-provider depends on it:
-   ```sh
+   git fetch upstream
+   git checkout --detach upstream/main
    git tag -s client/v0.6.0 -m "client/v0.6.0"
    git push upstream client/v0.6.0
    ```
 
-   Update the deps:
+2. Bump the root module's dependency on the client via a regular PR to `main`:
    ```sh
+   git checkout -b bump-client-v0.6.0 --no-track upstream/main
    go mod edit -require=github.com/kcp-dev/multicluster-provider/client@v0.6.0
    go mod tidy
    git add go.mod go.sum
+   git commit -s -m "Bump client/v0.6.0"
+   git push <fork> bump-client-v0.6.0
    ```
 
-   And finally tag the main module:
+3. Create the release branch from `main` (which now contains the bump) and tag
+   the root module (signed):
    ```sh
+   git fetch upstream
+   git checkout -b release-0.6 --no-track upstream/main
+   git push upstream release-0.6
    git tag -s v0.6.0 -m "v0.6.0"
    git push upstream v0.6.0
    ```
 
-3. The GoReleaser workflow builds binaries for Linux and macOS (amd64/arm64) and creates a **draft** GitHub release.
+   `main`, `release-0.6` and `v0.6.0` now all point at the same commit.
 
-4. Review the draft release on GitHub, edit release notes as needed, and publish it.
+4. The GoReleaser workflow builds binaries for Linux and macOS (amd64/arm64) and creates a **draft** GitHub release.
+
+5. Review the draft release on GitHub, edit release notes as needed, and publish it.
 
 ### Patch Release (e.g., v0.6.1)
 
+Patch releases are cut from the release branch, so the client bump happens
+there instead of on `main`.
+
 1. Cherry-pick fixes into the release branch:
    ```sh
-   git checkout release-0.6
+   git checkout -b release-0.6 --no-track upstream/release-0.6
    git cherry-pick <commit-sha>
+   ```
+
+2. Tag the client module (signed) and bump the root module's dependency on it:
+   ```sh
+   git tag -s client/v0.6.1 -m "client/v0.6.1"
+   git push upstream client/v0.6.1
+
+   go mod edit -require=github.com/kcp-dev/multicluster-provider/client@v0.6.1
+   go mod tidy
+   git add go.mod go.sum
+   git commit -s -m "Bump client/v0.6.1"
    git push upstream release-0.6
    ```
 
-2. Tag both modules and push (signed):
+3. Tag the root module (signed):
    ```sh
    git tag -s v0.6.1 -m "v0.6.1"
-   git tag -s client/v0.6.1 -m "client/v0.6.1"
-   git push upstream v0.6.1 client/v0.6.1
+   git push upstream v0.6.1
    ```
 
-3. Review and publish the draft GitHub release.
+4. Review and publish the draft GitHub release.
