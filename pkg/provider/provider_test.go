@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
@@ -55,11 +56,12 @@ func testProvider(t *testing.T, extractURLs func(client.Object) ([]string, error
 			ExtractURLsFromEndpointSlice: extractURLs,
 			Log:                          &logger,
 		},
-		config:           &rest.Config{Host: "https://kcp.example.com"},
-		Clusters:         clusters.New[cluster.Cluster](),
-		watchedEndpoints: map[string]*watchedEndpoint{},
-		queue:            workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
-		aggregateCache:   mcpcache.NewAggregateCache(scheme.Scheme),
+		config:            &rest.Config{Host: "https://kcp.example.com"},
+		Clusters:          clusters.New[cluster.Cluster](),
+		watchedEndpoints:  map[string]*watchedEndpoint{},
+		queue:             workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]()),
+		aggregateCache:    mcpcache.NewAggregateCache(scheme.Scheme),
+		endpointSliceName: "test",
 	}
 
 	p.watchEndpointFunc = func(ctx context.Context, cfg *rest.Config, aware multicluster.Aware) (*watchedEndpoint, error) {
@@ -200,10 +202,121 @@ func TestEndpointSliceUpdate_IdempotentAdd(t *testing.T) {
 	obj := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test"}}
 
 	vwURLs = []string{"https://kcp.example.com/endpoint-1"}
-	p.endpointSliceUpdate(t.Context(), aware, obj)
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
 	assert.Equal(t, 1, callCount)
 
 	// Same URL again — should not call watchEndpointFunc a second time.
-	p.endpointSliceUpdate(t.Context(), aware, obj)
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
 	assert.Equal(t, 1, callCount)
+}
+
+func TestCheck(t *testing.T) {
+	var vwURLs []string
+	extractURLs := func(_ client.Object) ([]string, error) {
+		return vwURLs, nil
+	}
+
+	p := testProvider(t, extractURLs)
+	failing := true
+	p.watchEndpointFunc = func(ctx context.Context, cfg *rest.Config, aware multicluster.Aware) (*watchedEndpoint, error) {
+		if failing {
+			return nil, errors.New("connection refused")
+		}
+		_, cancel := context.WithCancel(ctx)
+		return &watchedEndpoint{cancel: cancel}, nil
+	}
+
+	aware := &mockAware{}
+	obj := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test"}}
+
+	t.Log("Slice not yet observed")
+	err := p.Check()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `endpoint slice "test"`)
+
+	t.Log("Slice observed with no endpoints is ready")
+	p.setStatus("test", nil)
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.NoError(t, p.Check())
+
+	t.Log("Failing endpoint is reported with its error")
+	vwURLs = []string{"https://kcp.example.com/endpoint-1"}
+	require.Error(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	err = p.Check()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), vwURLs[0])
+	assert.Contains(t, err.Error(), "connection refused")
+
+	t.Log("URL dropped from the slice clears its failure")
+	vwURLs = nil
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.NoError(t, p.Check())
+
+	t.Log("Successful retry clears the failure")
+	vwURLs = []string{"https://kcp.example.com/endpoint-1"}
+	require.Error(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.Error(t, p.Check())
+	failing = false
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.NoError(t, p.Check())
+
+	t.Log("Stopped provider is unready")
+	p.mu.Lock()
+	p.stopped = true
+	p.mu.Unlock()
+	err = p.Check()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stopped")
+}
+
+func TestEndpointSliceUpdate_ReplacesStoppedWatcher(t *testing.T) {
+	var vwURLs []string
+	extractURLs := func(_ client.Object) ([]string, error) {
+		return vwURLs, nil
+	}
+
+	p := testProvider(t, extractURLs)
+	var created []*watchedEndpoint
+	var contexts []context.Context
+	p.watchEndpointFunc = func(ctx context.Context, cfg *rest.Config, aware multicluster.Aware) (*watchedEndpoint, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		we := &watchedEndpoint{cancel: cancel, done: make(chan struct{})}
+		created = append(created, we)
+		contexts = append(contexts, ctx)
+		return we, nil
+	}
+
+	aware := &mockAware{}
+	obj := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "test"}}
+
+	vwURLs = []string{"https://kcp.example.com/endpoint-1"}
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.Len(t, created, 1)
+
+	t.Log("A running watcher is left alone")
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.Len(t, created, 1)
+
+	t.Log("A watcher whose cache exited is torn down and replaced")
+	close(created[0].done)
+	require.NoError(t, p.endpointSliceUpdate(t.Context(), aware, obj))
+	require.Len(t, created, 2)
+	assert.Same(t, created[1], p.watchedEndpoints[vwURLs[0]])
+	require.Error(t, contexts[0].Err(), "old watcher must be cancelled")
+	require.NoError(t, contexts[1].Err())
+}
+
+func TestRequeueSlice(t *testing.T) {
+	p := testProvider(t, func(_ client.Object) ([]string, error) { return nil, nil })
+
+	t.Log("Nothing to requeue before the slice was observed")
+	p.requeueSlice()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, 0, p.queue.Len())
+
+	p.setStatus("test", nil)
+	p.requeueSlice()
+	require.Eventually(t, func() bool { return p.queue.Len() == 1 }, 5*time.Second, 10*time.Millisecond)
+	key, _ := p.queue.Get()
+	assert.Equal(t, "test", key)
 }

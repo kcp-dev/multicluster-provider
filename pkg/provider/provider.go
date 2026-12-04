@@ -20,7 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -162,6 +165,21 @@ type Provider struct {
 
 	// aggregateCache provides an aggregated view across all shard caches.
 	aggregateCache *mcpcache.AggregateCache
+
+	// endpointSliceName is the name of the watched endpoint slice, for Check.
+	endpointSliceName string
+
+	// mu guards the fields below, which the worker in Start writes and
+	// Check reads.
+	mu sync.Mutex
+	// stopped is set when Start returns.
+	stopped bool
+	// sliceKey is the queue key of the last processed endpoint slice. Empty
+	// until the slice has been processed once.
+	sliceKey string
+	// failing holds the last error of every published endpoint whose
+	// watcher could not be started.
+	failing map[string]error
 }
 
 // NewProvider returns a Provider.
@@ -190,10 +208,12 @@ func NewProvider(cfg *rest.Config, endpointSliceName string, opts Options) (*Pro
 
 	p.recorderManager = mcrecorder.NewManager(p.opts.Scheme, p.opts.Log.WithName("recorder-manager"))
 	p.watchedEndpoints = map[string]*watchedEndpoint{}
+	p.endpointSliceName = endpointSliceName
 	p.queue = workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
 	p.watchEndpointFunc = func(ctx context.Context, cfg *rest.Config, aware multicluster.Aware) (*watchedEndpoint, error) {
 		return newWatchedEndpoint(ctx, cfg, aware, &watchedEndpoint{
 			opts:                 p.opts,
+			onStopped:            p.requeueSlice,
 			getCluster:           p.Clusters.Get,
 			addCluster:           p.Clusters.Add,
 			removeCluster:        p.Clusters.Remove,
@@ -229,10 +249,45 @@ func (p *Provider) IndexField(ctx context.Context, obj client.Object, field stri
 	return p.Clusters.IndexField(ctx, obj, field, extractValue)
 }
 
+// Check reports why the provider is not watching every published virtual
+// workspace endpoint, or nil. It is meant to back a readiness probe: a
+// provider whose endpoint watchers keep failing otherwise holds its lease and
+// answers health checks while reconciling nothing so blocking the termination
+// and potential recovery.
+//
+// Unready states: the endpoint slice has not been processed yet (including
+// before Start); an endpoint watcher is failing and being retried; Start has
+// returned. A slice that publishes no endpoints is ready: kcp publishes a
+// shard's URL only once the export has a consumer there.
+func (p *Provider) Check() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	switch {
+	case p.stopped:
+		return errors.New("provider has stopped")
+	case p.sliceKey == "":
+		return fmt.Errorf("waiting for endpoint slice %q to be observed", p.endpointSliceName)
+	case len(p.failing) == 0:
+		return nil
+	}
+
+	parts := make([]string, 0, len(p.failing))
+	for _, url := range slices.Sorted(maps.Keys(p.failing)) {
+		parts = append(parts, fmt.Sprintf("%s: %v", url, p.failing[url]))
+	}
+	return fmt.Errorf("not watching virtual workspace endpoint(s), retrying: %s", strings.Join(parts, "; "))
+}
+
 // Start starts the provider, watches for VW endpoints and
 func (p *Provider) Start(ctx context.Context, aware multicluster.Aware) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	defer func() {
+		p.mu.Lock()
+		p.stopped = true
+		p.mu.Unlock()
+	}()
 	defer func() {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
@@ -317,11 +372,13 @@ func (p *Provider) processNextEndpointSlice(ctx context.Context, aware multiclus
 	switch err := p.cache.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, obj); {
 	case apierrors.IsNotFound(err):
 		p.stopAllWatchedEndpoints()
+		p.setStatus(key, nil)
 	case err != nil:
 		p.opts.Log.Error(err, "failed to get endpointslice object, retrying", "key", key)
 		p.queue.AddRateLimited(key)
 		return true
 	default:
+		p.setStatus(key, nil)
 		if err := p.endpointSliceUpdate(ctx, aware, obj); err != nil {
 			p.opts.Log.Error(err, "failed to watch endpoints, retrying", "key", key)
 			p.queue.AddRateLimited(key)
@@ -342,11 +399,18 @@ func (p *Provider) endpointSliceUpdate(ctx context.Context, aware multicluster.A
 		return fmt.Errorf("error getting virtual workspace URLs from endpointslice object %q: %w", obj.GetName(), err)
 	}
 
-	var errs []error
+	failing := map[string]error{}
 	for _, url := range urls {
-		if _, ok := p.watchedEndpoints[url]; ok {
-			// endpoint is already handled
-			continue
+		if we, ok := p.watchedEndpoints[url]; ok {
+			if !we.stopped() {
+				// endpoint is already handled
+				continue
+			}
+			// the cache exited on its own; tear the watcher down and start over
+			p.opts.Log.Info("endpoint watcher stopped, re-establishing", "url", url)
+			we.cancel()
+			p.aggregateCache.RemoveCache(url)
+			delete(p.watchedEndpoints, url)
 		}
 
 		cfg := rest.CopyConfig(p.config)
@@ -354,7 +418,7 @@ func (p *Provider) endpointSliceUpdate(ctx context.Context, aware multicluster.A
 
 		we, err := p.watchEndpointFunc(ctx, cfg, aware)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to watch endpoint %q: %w", url, err))
+			failing[url] = err
 			continue
 		}
 		p.watchedEndpoints[url] = we
@@ -372,7 +436,34 @@ func (p *Provider) endpointSliceUpdate(ctx context.Context, aware multicluster.A
 		delete(p.watchedEndpoints, watchedURL)
 	}
 
+	p.mu.Lock()
+	p.failing = failing
+	p.mu.Unlock()
+
+	var errs []error
+	for _, url := range slices.Sorted(maps.Keys(failing)) {
+		errs = append(errs, fmt.Errorf("failed to watch endpoint %q: %w", url, failing[url]))
+	}
 	return errors.Join(errs...)
+}
+
+// setStatus records the processed endpoint slice key and the failing endpoints.
+func (p *Provider) setStatus(key string, failing map[string]error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sliceKey = key
+	p.failing = failing
+}
+
+// requeueSlice re-enqueues the endpoint slice after an endpoint watcher's
+// cache exited on its own, so the worker replaces the watcher.
+func (p *Provider) requeueSlice() {
+	p.mu.Lock()
+	key := p.sliceKey
+	p.mu.Unlock()
+	if key != "" {
+		p.queue.AddRateLimited(key)
+	}
 }
 
 func (p *Provider) stopAllWatchedEndpoints() {
@@ -390,6 +481,12 @@ type watchedEndpoint struct {
 	wildcardCache mcpcache.WildcardCache
 	logger        *logr.Logger
 
+	// done is closed when the wildcard cache has exited.
+	done chan struct{}
+	// onStopped is called when the wildcard cache exits while its context
+	// is still live.
+	onStopped func()
+
 	getCluster           func(ctx context.Context, name multicluster.ClusterName) (cluster.Cluster, error)
 	addCluster           func(ctx context.Context, name multicluster.ClusterName, cl cluster.Cluster, aware multicluster.Aware) error
 	removeCluster        func(name multicluster.ClusterName)
@@ -401,6 +498,7 @@ func newWatchedEndpoint(ctx context.Context, cfg *rest.Config, aware multicluste
 	ctx, cancel := context.WithCancel(ctx)
 	we.cancel = cancel
 	we.config = cfg
+	we.done = make(chan struct{})
 
 	wildcardCache, err := mcpcache.NewWildcardCache(we.config, cache.Options{Scheme: we.opts.Scheme})
 	if err != nil {
@@ -528,9 +626,23 @@ func (we *watchedEndpoint) start(ctx context.Context, aware multicluster.Aware) 
 		if err := we.wildcardCache.Start(ctx); err != nil {
 			we.logger.Error(err, "error in cache for endpoint")
 		}
+		close(we.done)
+		if ctx.Err() == nil && we.onStopped != nil {
+			we.onStopped()
+		}
 	}()
 
 	return nil
+}
+
+// stopped reports whether the wildcard cache has exited.
+func (we *watchedEndpoint) stopped() bool {
+	select {
+	case <-we.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (we *watchedEndpoint) update(ctx context.Context, obj client.Object, aware multicluster.Aware) error {
