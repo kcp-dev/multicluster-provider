@@ -28,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/go-logr/logr"
+
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -197,7 +198,9 @@ func (l *lazyRecorder) ensureRecording() {
 		_, broadcaster := l.prov.getBroadcaster()
 		rec := broadcaster.NewRecorder(l.prov.scheme, l.name)
 		l.eventRecorder = rec
-		l.annotatedEventRecorder = rec.(events.AnnotatedEventRecorder)
+		if annotated, ok := rec.(events.AnnotatedEventRecorder); ok {
+			l.annotatedEventRecorder = annotated
+		}
 	})
 }
 
@@ -205,20 +208,29 @@ func (l *lazyRecorder) Eventf(regarding runtime.Object, related runtime.Object, 
 	l.ensureRecording()
 
 	l.prov.lock.RLock()
-	if !l.prov.stopped {
-		l.eventRecorder.Eventf(regarding, related, eventtype, reason, action, note, args...)
+	defer l.prov.lock.RUnlock()
+
+	if l.prov.stopped {
+		return
 	}
-	l.prov.lock.RUnlock()
+	l.eventRecorder.Eventf(regarding, related, eventtype, reason, action, note, args...)
 }
 
 func (l *lazyRecorder) AnnotatedEventf(regarding runtime.Object, related runtime.Object, annotations map[string]string, eventtype, reason, action, note string, args ...any) {
 	l.ensureRecording()
 
-	l.prov.lock.RLock()
-	if !l.prov.stopped {
-		l.annotatedEventRecorder.AnnotatedEventf(regarding, related, annotations, eventtype, reason, action, note, args...)
+	if l.annotatedEventRecorder == nil {
+		l.prov.logger.Error(nil, "Dropping annotated event, recorder does not implement AnnotatedEventRecorder", "recorder", l.name, "reason", reason)
+		return
 	}
-	l.prov.lock.RUnlock()
+
+	l.prov.lock.RLock()
+	defer l.prov.lock.RUnlock()
+
+	if l.prov.stopped {
+		return
+	}
+	l.annotatedEventRecorder.AnnotatedEventf(regarding, related, annotations, eventtype, reason, action, note, args...)
 }
 
 // deprecatedRecorder implements the old events API during the tranisiton and will be removed in a future release.
@@ -244,28 +256,34 @@ func (l *deprecatedRecorder) Event(object runtime.Object, eventtype, reason, mes
 	l.ensureRecording()
 
 	l.prov.lock.RLock()
-	if !l.prov.stopped {
-		l.rec.Event(object, eventtype, reason, message)
+	defer l.prov.lock.RUnlock()
+
+	if l.prov.stopped {
+		return
 	}
-	l.prov.lock.RUnlock()
+	l.rec.Event(object, eventtype, reason, message)
 }
 
 func (l *deprecatedRecorder) Eventf(object runtime.Object, eventtype, reason, messageFmt string, args ...any) {
 	l.ensureRecording()
 
 	l.prov.lock.RLock()
-	if !l.prov.stopped {
-		l.rec.Eventf(object, eventtype, reason, messageFmt, args...)
+	defer l.prov.lock.RUnlock()
+
+	if l.prov.stopped {
+		return
 	}
-	l.prov.lock.RUnlock()
+	l.rec.Eventf(object, eventtype, reason, messageFmt, args...)
 }
 
 func (l *deprecatedRecorder) AnnotatedEventf(object runtime.Object, annotations map[string]string, eventtype, reason, messageFmt string, args ...any) {
 	l.ensureRecording()
 
 	l.prov.lock.RLock()
-	if !l.prov.stopped {
-		l.rec.AnnotatedEventf(object, annotations, eventtype, reason, messageFmt, args...)
+	defer l.prov.lock.RUnlock()
+
+	if l.prov.stopped {
+		return
 	}
-	l.prov.lock.RUnlock()
+	l.rec.AnnotatedEventf(object, annotations, eventtype, reason, messageFmt, args...)
 }
