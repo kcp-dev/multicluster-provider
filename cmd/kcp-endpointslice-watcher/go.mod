@@ -10,7 +10,7 @@ require (
 	github.com/shibukawa/cdiff v0.1.3
 	k8s.io/apimachinery v0.37.3
 	sigs.k8s.io/controller-runtime v0.25.3
-	sigs.k8s.io/multicluster-runtime v0.25.2
+	sigs.k8s.io/multicluster-runtime v0.25.3
 	sigs.k8s.io/yaml v1.6.0
 )
 
