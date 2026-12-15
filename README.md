@@ -16,6 +16,14 @@ Currently available are:
 
 See [examples](./examples/) for sample code. All providers in this repository come with an example.
 
+## Kubebuilder plugin
+
+[kubebuilder](./kubebuilder/) is a [Kubebuilder external plugin](https://book.kubebuilder.io/plugins/extending/external-plugins.html). It scaffolds new projects as multicluster controllers that use the `apiexport` provider:
+
+```sh
+kubebuilder init --plugins go/v4,kcp-multicluster-provider/v1-alpha --domain example.com
+```
+
 ## Contributing
 
 Thanks for taking the time to start contributing!

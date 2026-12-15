@@ -12,8 +12,9 @@ This repository contains two Go modules that are tagged independently:
 |--------|-----------|---------|
 | `github.com/kcp-dev/multicluster-provider` (root) | `v<version>` | `v0.6.0` |
 | `github.com/kcp-dev/multicluster-provider/client` | `client/v<version>` | `client/v0.6.0` |
+| Kubebuilder plugin (`github.com/kcp-dev/multicluster-provider/kubebuilder`) | `kubebuilder/v<version>` | `kubebuilder/v0.1.0` |
 
-Both modules must be tagged for each release.
+Both Go modules must be tagged for each release. The Kubebuilder plugin is released on its own schedule, see [below](#kubebuilder-plugin-release).
 
 ## Release Branches
 
@@ -96,3 +97,26 @@ there instead of on `main`.
    ```
 
 4. Review and publish the draft GitHub release.
+
+## Kubebuilder Plugin Release
+
+The Kubebuilder plugin in [kubebuilder](kubebuilder/) is its own Go module, `github.com/kcp-dev/multicluster-provider/kubebuilder`. It is versioned separately from the provider. The tag prefix `kubebuilder/` matches the module directory, so both `go get .../kubebuilder@v0.1.0` and the binary releases work.
+
+To release it, push a signed tag:
+
+```sh
+git tag -s kubebuilder/v0.1.0 -m "kubebuilder/v0.1.0"
+git push upstream kubebuilder/v0.1.0
+```
+
+The `kubebuilder-plugin-release` GitHub workflow then does the following:
+
+1. It runs the plugin's unit and e2e tests.
+2. It builds Linux and macOS (amd64/arm64) archives with GoReleaser ([kubebuilder/.goreleaser.yaml](kubebuilder/.goreleaser.yaml)). Each archive contains the binary, the README and the license.
+3. It creates a **draft** GitHub release for the tag, with the archives and a `checksums.txt`.
+
+The open source edition of GoReleaser cannot parse prefixed tags such as `kubebuilder/v0.1.0`. The workflow therefore runs it with `GORELEASER_CURRENT_TAG=v0.1.0` and publishing skipped, and creates the GitHub release itself. To build the archives locally, run `make -C kubebuilder release-snapshot`.
+
+Review the draft release and publish it.
+
+Before tagging, check that the provider versions the plugin scaffolds are current. They are set in [internal/scaffolds/scaffolds.go](kubebuilder/internal/scaffolds/scaffolds.go).

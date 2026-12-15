@@ -47,6 +47,26 @@ presubmits:
               memory: 4Gi
               cpu: 2
 
+  - name: pull-multicluster-provider-kubebuilder-plugin
+    run_if_changed: "^kubebuilder/"
+    decorate: true
+    clone_uri: "https://github.com/kcp-dev/multicluster-provider"
+    labels:
+      preset-goproxy: "true"
+    spec:
+      containers:
+        - image: ghcr.io/kcp-dev/infra/build:1.26.3-1
+          command:
+            - make
+            - -C
+            - kubebuilder
+            - test
+            - test-e2e
+          resources:
+            requests:
+              memory: 4Gi
+              cpu: 2
+
   - name: pull-multicluster-provider-test
     always_run: true
     decorate: true
