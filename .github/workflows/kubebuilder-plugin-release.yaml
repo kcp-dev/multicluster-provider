@@ -1,0 +1,99 @@
+# Copyright 2026 The kcp Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Releases the Kubebuilder plugin (Go module .../kubebuilder) for every
+# kubebuilder/v<version> tag.
+#
+# Why GoReleaser does not publish the release itself:
+#
+# - The open source edition of GoReleaser rejects prefixed tags such as
+#   kubebuilder/v0.1.0 as invalid semver. It is therefore run with
+#   GORELEASER_CURRENT_TAG=v<version>, the bare version.
+# - If GoReleaser published, it would release under that bare v<version>
+#   tag. Bare v* tags belong to the provider modules of this repository, so
+#   the plugin release would collide with or create provider tags.
+# - The open source edition cannot override the release tag:
+#   release.tag is rejected with "field tag not found in type
+#   config.Release" (checked with v2.5.0). Prefixed tags are only supported
+#   by GoReleaser Pro (monorepo.tag_prefix).
+#
+# So GoReleaser only builds the archives and checksums (publishing skipped,
+# release.disable in kubebuilder/.goreleaser.yaml). The last step uploads
+# them with gh as a draft release for the real kubebuilder/v<version> tag.
+# With GoReleaser Pro, set monorepo.tag_prefix: kubebuilder/ and drop that
+# step.
+name: kubebuilder-plugin-release
+
+on:
+  push:
+    tags:
+      - "kubebuilder/v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: kubebuilder/go.mod
+          cache-dependency-path: kubebuilder/go.sum
+
+      - name: Test
+        run: make -C kubebuilder test test-e2e
+
+      - name: Set version
+        id: version
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#kubebuilder/}" >> "$GITHUB_ENV"
+          echo "version=${GITHUB_REF_NAME#kubebuilder/}" >> "$GITHUB_OUTPUT"
+
+      # Bare version for GoReleaser; publish is skipped because GoReleaser
+      # would release under that bare tag. validate is skipped because the
+      # bare tag does not exist in git. announce is skipped as well.
+      - name: Build archives
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: v2.5.0
+          workdir: kubebuilder
+          args: release --clean --skip=publish,validate,announce
+        env:
+          GORELEASER_CURRENT_TAG: ${{ steps.version.outputs.version }}
+
+      # GoReleaser cannot release under the prefixed tag (see the top of this
+      # file), so the release is created here for the tag that was pushed.
+      # It stays a draft until a maintainer reviews and publishes it.
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            kubebuilder/dist/*.tar.gz kubebuilder/dist/checksums.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "Kubebuilder plugin ${VERSION}" \
+            --notes "Kubebuilder external plugin \`kcp-multicluster-provider/v1-alpha\`.
+
+          Install: see https://github.com/kcp-dev/multicluster-provider/tree/${GITHUB_REF_NAME}/kubebuilder#install
+
+          Go module: \`go get github.com/kcp-dev/multicluster-provider/kubebuilder@${VERSION}\`"
